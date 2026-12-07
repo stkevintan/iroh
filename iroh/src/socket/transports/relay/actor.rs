@@ -2336,7 +2336,10 @@ impl RelayActor {
         let prev = self.config.my_relay.get();
         let prev_url = prev.as_ref().map(RelayStatus::url);
         // ember: net_report's choice if this actor may be home on it, else the nearest of those it may be (its one
-        // relay, as a relay transport of `Builder::home_on_every_relay` has).
+        // relay, as a relay transport of `Builder::home_on_every_relay` has). When net_report has no latency samples
+        // for any of `homes` (for example `NetReportConfig::minimal()` on relays without QAD, after a dynamic
+        // `insert_relay` puts more than one relay on transport 0), keep the current home if still allowed or fall back
+        // to the first home instead of dropping `my_relay`.
         let homes = self.homes();
         let preferred = match report.preferred_relay {
             Some(url) if homes.contains(&url) => Some(url),
@@ -2346,7 +2349,9 @@ impl RelayActor {
                 .iter()
                 .filter(|(_, url, _)| homes.contains(url))
                 .min_by_key(|(_, _, latency)| *latency)
-                .map(|(_, url, _)| url.clone()),
+                .map(|(_, url, _)| url.clone())
+                .or_else(|| prev_url.filter(|url| homes.contains(url)).cloned())
+                .or_else(|| homes.first().cloned()),
         };
         if preferred.as_ref() == prev_url {
             // No change.
@@ -5650,5 +5655,81 @@ mod tests {
 
         cancel.cancel();
         Ok(())
+    }
+
+    /// ember: an empty net_report (e.g. `NetReportConfig::minimal()` on relays without QAD) must not clear
+    /// `my_relay` when a dynamic `insert_relay` gives transport 0 more than one eligible home; it must keep
+    /// the current home if still eligible, fall back to the first eligible home when unset/removed, and clear
+    /// `my_relay` only when no eligible home remains.
+    #[tokio::test]
+    async fn empty_net_report_preserves_or_selects_home_with_multiple_homes() {
+        use crate::net_report::Report;
+        let r1: RelayUrl = "http://127.0.0.1:1".parse().unwrap();
+        let r2: RelayUrl = "http://127.0.0.1:2".parse().unwrap();
+        let r3: RelayUrl = "http://127.0.0.1:3".parse().unwrap();
+        let map: iroh_relay::RelayMap = [r1.clone(), r2.clone(), r3.clone()].into_iter().collect();
+        let (received, _rx) = mpsc::channel(8);
+        let cancel = CancellationToken::new();
+        let mut actor = RelayActor::new(test_config(map.clone(), vec![]), received, cancel.clone());
+        let (h1, _in1, _send1) = silent_handle();
+        let (h2, _in2, _send2) = silent_handle();
+        let (h3, _in3, _send3) = silent_handle();
+        actor.active_relays.insert(r1.clone(), h1);
+        actor.active_relays.insert(r2.clone(), h2);
+        actor.active_relays.insert(r3.clone(), h3);
+
+        // 1. Existing home (`r2`) is preserved on an empty report even when `homes.len() == 3`.
+        actor
+            .config
+            .my_relay
+            .set(r2.clone(), RelayConnectionState::Connected);
+        actor.on_network_change(Report::default()).await;
+        assert_eq!(
+            actor.config.my_relay.get().map(|s| s.url().clone()),
+            Some(r2.clone()),
+            "empty report must keep existing home relay"
+        );
+
+        // 2. When `my_relay` is unset and report is empty, picks first eligible home (`r1`).
+        actor.config.my_relay.clear();
+        actor.on_network_change(Report::default()).await;
+        assert_eq!(
+            actor.config.my_relay.get().map(|s| s.url().clone()),
+            Some(r1.clone()),
+            "empty report must fall back to first eligible home when unset"
+        );
+
+        // 3. When `preferred_relay` names an eligible home, that choice wins over fallback.
+        let measured = Report {
+            preferred_relay: Some(r2.clone()),
+            ..Default::default()
+        };
+        actor.on_network_change(measured).await;
+        assert_eq!(
+            actor.config.my_relay.get().map(|s| s.url().clone()),
+            Some(r2.clone()),
+            "measured preferred_relay must still win over fallback"
+        );
+
+        // 4. When current home (`r2`) is excluded while two homes (`r1`, `r3`) remain, falls back to first eligible (`r1`).
+        actor.config.excludes.write().unwrap().push(r2.clone());
+        actor.on_network_change(Report::default()).await;
+        assert_eq!(
+            actor.config.my_relay.get().map(|s| s.url().clone()),
+            Some(r1.clone()),
+            "empty report after excluding current home with >=2 remaining homes must fall back to first eligible home"
+        );
+
+        // 5. When no eligible homes remain, `my_relay` is cleared.
+        map.remove(&r1);
+        map.remove(&r2);
+        map.remove(&r3);
+        actor.on_network_change(Report::default()).await;
+        assert!(
+            actor.config.my_relay.get().is_none(),
+            "empty homes must clear my_relay"
+        );
+
+        cancel.cancel();
     }
 }
